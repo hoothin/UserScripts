@@ -72,6 +72,7 @@
 // @grant        GM_notification
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_getResourceText
 // @grant        GM_addStyle
 // @grant        GM_openInTab
 // @grant        GM_deleteValue
@@ -82,11 +83,15 @@
 // @grant        GM.notification
 // @grant        GM.getValue
 // @grant        GM.setValue
+// @grant        GM.getResourceText
 // @grant        GM.addStyle
 // @grant        GM.openInTab
 // @grant        GM.deleteValue
 // @grant        GM.info
 // @grant        GM.setClipboard
+// @resource     wedataBase https://hoothin.github.io/UserScripts/Pagetual/items_all.json.gz.b64
+// @resource     pagetualBase https://hoothin.github.io/UserScripts/Pagetual/pagetualRules.json.gz.b64
+// @resource     ruleBaseVersion https://hoothin.github.io/UserScripts/Pagetual/version
 // @homepage     https://github.com/hoothin/UserScripts/tree/master/Pagetual
 // @supportURL   https://github.com/hoothin/UserScripts/issues
 // @connect      wedata.net
@@ -4463,10 +4468,11 @@
         })(),
         setItem: function(key, value) {
             if (this.supportGMPromise) {
-                GM.setValue(key, value);
+                const saved = GM.setValue(key, value);
                 if (value === "" && typeof GM !== 'undefined' && typeof GM.deleteValue !== 'undefined') {
                     GM.deleteValue(key);
                 }
+                return saved;
             } else if (this.supportGM) {
                 GM_setValue(key, value);
                 if (value === "" && typeof GM_deleteValue !== 'undefined') {
@@ -4498,6 +4504,7 @@
         }
     };
     async function getData(key) {
+        if (storage.supportGMPromise) return GM.getValue(key);
         return new Promise((resolve) => {
             storage.getItem(key, value => {
                 resolve(value);
@@ -4544,6 +4551,7 @@
     const firstRunPage = "https://pagetual.hoothin.com/firstRun";
     const wedataRulesUrl = "http://wedata.net/databases/AutoPagerize/items_all.json";
     const wedataMirrorRulesUrl = "https://hoothin.github.io/UserScripts/Pagetual/items_all.json";
+    const pagetualSource = /(?:^https:\/\/hoothin\.github\.io\/UserScripts|\/hoothin\/UserScripts[^?#]*)\/Pagetual\/pagetualRules\.json(?:[?#]|$)/i;
     const guidePage = /^https?:\/\/.*pagetual.*rule\.html/i;
     const ruleImportUrlReg = /greasyfork\.org\/.*scripts\/438684(\-[^\/]*)?(\/discussions|\/?$|\/feedback)|github\.com\/hoothin\/UserScripts\/(tree\/master\/Pagetual|issues)|^https:\/\/pagetual\.hoothin\.com\/.*first(Run|-run)\.html/i;
     const allOfBody = "body>*";
@@ -5023,11 +5031,12 @@
 
         async initSavedRules(callback) {
             var self = this;
-            let smartRules = await getData("smartRules");
+            const [smartRules, hpRules, customRules] = await Promise.all([
+                getData("smartRules"), getData("hpRules"), getData("customRules")
+            ]);
             if (smartRules) self.smartRules = smartRules;
-            let hpRules = await getData("hpRules");
             if (hpRules) self.hpRules = hpRules;
-            let customRules = await getData("customRules");
+            self.savedCache = {smartRules: JSON.stringify(self.smartRules), hpRules: JSON.stringify(self.hpRules)};
             if (customRules) self.customRules = customRules;
             if (_unsafeWindow.pagetualRules && _unsafeWindow.pagetualRules.length) {
                 _unsafeWindow.pagetualRules.forEach(rule => {
@@ -5035,9 +5044,144 @@
                 });
                 self.customRules = _unsafeWindow.pagetualRules.concat(self.customRules);
             }
-            let rules = await getData("rules");
-            if (rules) self.rules = rules;
             callback();
+        }
+
+        async saveCache(key, clear) {
+            if (clear) this[key] = [];
+            // Matched rules are mutated in place, including nextLink = 0.
+            try {
+                const snapshot = JSON.stringify(this[key]);
+                if (!clear && this.savedCache[key] === snapshot) return;
+                this.savedCache[key] = snapshot;
+                await storage.setItem(key, this[key]);
+            } catch (e) {
+                delete this.savedCache[key];
+                debug(e, key);
+            }
+        }
+
+        parseRuleVersion(text) {
+            const version = Number(text);
+            return Number.isSafeInteger(version) && version > 0 ? version : 0;
+        }
+
+        async getRuleBase() {
+            if (this.ruleBase) return this.ruleBase;
+            const read = typeof GM_getResourceText === "function" ? GM_getResourceText :
+                typeof GM !== "undefined" && GM.getResourceText && (name => GM.getResourceText(name));
+            if (!read || typeof DecompressionStream === "undefined") return;
+            const load = async name => {
+                try {
+                    const text = await read(name);
+                    if (name === "ruleBaseVersion") return this.parseRuleVersion(text);
+                    // Decode locally because a page's CSP can block fetch() of resource URLs.
+                    const bytes = Uint8Array.fromBase64 ? Uint8Array.fromBase64(text) : Uint8Array.from(atob(text), c => c.charCodeAt(0));
+                    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+                    const items = await new Response(stream).json();
+                    if (!this.validRuleList(items)) throw new Error("Invalid rule resource");
+                    return items.reverse().map(item => this.formatRule(item));
+                } catch (e) {
+                    debug(e, name);
+                }
+            };
+            const [wedata, pagetual, version] = await Promise.all([load("wedataBase"), load("pagetualBase"), load("ruleBaseVersion")]);
+            if (!wedata && !pagetual) return;
+            this.ruleBase = {
+                // Stored offsets require both resources, even when only one is subscribed.
+                version: wedata && pagetual && version,
+                rules: (wedata || []).concat(pagetual || []),
+                wedataCount: wedata ? wedata.length : 0
+            };
+            return this.ruleBase;
+        }
+
+        expandRules(parts, base) {
+            const rules = [];
+            for (const part of parts) {
+                if (!Array.isArray(part)) {
+                    if (!part || !part.url) throw new Error("Invalid rule");
+                    rules.push(part);
+                    continue;
+                }
+                const [start, count, from] = part;
+                if (from == null || !Number.isInteger(start) || !Number.isInteger(count) || start < 0 || count < 1 || start + count > base.length) {
+                    throw new Error("Invalid rule range");
+                }
+                for (let i = start; i < start + count; i++) rules.push({...base[i], from});
+            }
+            return rules;
+        }
+
+        loadRules() {
+            // A background update and the first uncached match can start together.
+            if (!this.loadingRules) this.loadingRules = this.readRules().catch(e => {
+                this.loadingRules = null;
+                throw e;
+            });
+            return this.loadingRules;
+        }
+
+        async readRules() {
+            const saved = await getData("rules");
+            if (Array.isArray(saved) && saved.length) {
+                this.rules = saved;
+                // Keep the one-time conversion off the first match's critical path.
+                if (!inUpdate) setTimeout(() => {
+                    if (!inUpdate && this.rules === saved) this.saveRules(true).catch(e => debug(e, "Rule migration"));
+                }, 2000);
+                return;
+            }
+            const base = await this.getRuleBase();
+            if (base && base.version && saved && saved.base === base.version) {
+                try {
+                    this.rules = this.expandRules(saved.parts, base.rules);
+                    return;
+                } catch (e) {
+                    debug(e, "Invalid rule ranges");
+                }
+            }
+            // Never apply old offsets to refreshed resources. Keep the user's subscription order.
+            const explicit = saved && Array.isArray(saved.parts) ? saved.parts.filter(part => part && part.url) : [];
+            const parts = ruleUrls.flatMap(({id, url}) => {
+                if (base && id === 1 && base.wedataCount) return [[0, base.wedataCount, id]];
+                if (base && pagetualSource.test(url) && base.rules.length > base.wedataCount) return [[base.wedataCount, base.rules.length - base.wedataCount, id]];
+                return explicit.filter(rule => rule.from === id);
+            });
+            this.rules = this.expandRules(parts, base && base.rules);
+            if (!saved || Array.isArray(saved)) return;
+            this.missingBase = true;
+            if (!inUpdate) updateRules(() => {}, (rule, err) => debug(err, rule.url), true);
+        }
+
+        async saveRules(migrate) {
+            if (this.missingBase) return;
+            const base = await this.getRuleBase();
+            const version = base && base.version;
+            if (migrate && !version) return;
+            // Live matches can mutate rules. Migrate the stored data and recheck before replacing it.
+            const rules = migrate ? await getData("rules") : this.rules;
+            if (!Array.isArray(rules)) return;
+            let value = rules;
+            if (version) {
+                const sources = new Set(ruleUrls.filter(r => r.id === 1 || pagetualSource.test(r.url)).map(r => r.id));
+                const indexes = new Map(base.rules.map((rule, i) => [JSON.stringify(rule), i]));
+                const parts = [];
+                for (const rule of rules) {
+                    const i = sources.has(rule.from) ? indexes.get(JSON.stringify({...rule, from: undefined})) : undefined;
+                    const last = parts[parts.length - 1];
+                    if (i === undefined) parts.push(rule);
+                    else if (Array.isArray(last) && last[2] === rule.from && last[0] + last[1] === i) last[1]++;
+                    else parts.push([i, 1, rule.from]);
+                }
+                if (parts.length < rules.length && JSON.stringify(this.expandRules(parts, base.rules)) === JSON.stringify(rules)) {
+                    value = {base: version, parts};
+                }
+            }
+            if (migrate && value === rules) return;
+            const current = JSON.stringify(await getData("rules"));
+            if (migrate && (inUpdate || current !== JSON.stringify(rules))) return;
+            if (current !== JSON.stringify(value)) await storage.setItem("rules", value);
         }
 
         saveCurSiteRule() {
@@ -5060,6 +5204,7 @@
                     'Referer': url
                 },
                 onload: function(res) {
+                    if (res.status >= 400) return callback(null, res.status);
                     let json = null;
                     try {
                         json = JSON.parse(res.response || res.responseText);
@@ -5075,6 +5220,10 @@
                     callback(null, e);
                 }
             });
+        }
+
+        validRuleList(items) {
+            return Array.isArray(items) && items.length > 0 && items.every(item => item && (item.url || (item.data && item.data.url)));
         }
 
         formatRule(item, from) {
@@ -5107,6 +5256,7 @@
                 url = url + "&" + Date.now();
             }
             this.requestJSON(url, (json,err) => {
+                if (!this.validRuleList(json)) json = null;
                 if (!json) {
                     debug(err, "Failed to update " + url + " rules!");
                 }
@@ -5296,12 +5446,12 @@
         }
 
         findNoNext() {
-            if (!this.curSiteRule || !this.curSiteRule.smart || this.curSiteRule.nextLink === 0 || this.possibleRule) return;
+            if (!this.curSiteRule || !this.curSiteRule.smart || this.curSiteRule.nextLink === 0 || this.possibleRule || this.missingBase) return;
             let self = this;
             self.curSiteRule.nextLink = 0;
             self.smartRules = self.smartRules.filter(item => {return item && item.url !== self.curSiteRule.url;});
             self.smartRules.unshift(self.curSiteRule);
-            storage.setItem("smartRules", self.smartRules);
+            self.saveCache("smartRules");
         }
 
         async getRule(callback) {
@@ -5468,14 +5618,14 @@
                 while (document.hidden) {
                     await sleep(1000);
                 }
+                if (!r) await self.loadRules();
                 setTimeout(() => {
-                    let end = r + 20;
-                    end = end > self.rules.length ? self.rules.length : end;
-                    for (; r < end; r++) {
-                        let rule = self.rules[r];
-                        if (checkRule(rule)) return;
+                    const deadline = performance.now() + 4;
+                    while (r < self.rules.length) {
+                        if (checkRule(self.rules[r++])) return;
+                        if (r % 20 === 0 && performance.now() >= deadline) break;
                     }
-                    if (end >= self.rules.length) {
+                    if (r >= self.rules.length) {
                         if (document.documentElement && document.documentElement.className && document.documentElement.className.indexOf && document.documentElement.className.indexOf('discourse') !== -1) {
                             setRule({url: href.replace(/[^\/]+$/, ""), smart: true, nextLink: 0, listenUrlChange: false});
                         } else {
@@ -5487,7 +5637,7 @@
                     }
                 }, 1);
             }
-            searchByTime();
+            searchByTime().catch(e => debug(e, "Load rules"));
         }
 
         addToHpRules(instead) {
@@ -5551,7 +5701,7 @@
                     }
                     return aSort - bSort;
                 });
-                storage.setItem("hpRules", this.hpRules);
+                this.saveCache("hpRules");
             } catch (e) {
                 debug(e);
             }
@@ -7615,13 +7765,13 @@
                 //若是再亂匹配就不緩存wedata，或者只在找完本地規則之後再考慮wedata的緩存
                 if (self.curSiteRule.smart) {
                     delete self.curSiteRule.pageElement;
-                    if (!self.possibleRule) {
+                    if (!self.possibleRule && !self.missingBase) {
                         self.smartRules = self.smartRules.filter(item => {return item && item.url != self.curSiteRule.url});
                         self.smartRules.unshift(self.curSiteRule);
                         if (self.smartRules.length > 100) {
                             self.smartRules.pop();
                         }
-                        storage.setItem("smartRules", self.smartRules);
+                        self.saveCache("smartRules");
                     }
                 } else if (self.curSiteRule && self.curSiteRule.url.length > 13) {
                     self.addToHpRules();
@@ -9663,7 +9813,7 @@
 
     var inUpdate = false;
     var importHandler, configCon;
-    function initConfig(href) {
+    async function initConfig(href) {
         if (location.hostname === "github.com") {
             if (location.href.indexOf("https://github.com/hoothin/UserScripts/issues/new?labels=Pagetual&template=custom-rule-request.md&title=Request%20Pagetual%20support%20for%20") === 0) {
                 let issue_body = document.getElementById("issue_body");
@@ -9749,8 +9899,8 @@
                                 ruleParser.hpRules.unshift(r);
                             }
                             storage.setItem("customRules", ruleParser.customRules);
-                            storage.setItem("hpRules", ruleParser.hpRules);
-                            storage.setItem("smartRules", []);
+                            ruleParser.saveCache("hpRules");
+                            ruleParser.saveCache("smartRules", true);
                             showTips(i18n("importSucc"));
                         } else {
                             rules = rules.split("\n");
@@ -9870,6 +10020,7 @@
             document.addEventListener("mouseover", importHandler);
 
             if (inConfig) {
+                await ruleParser.loadRules();
                 if (!inUpdate && _GM_info.script && _GM_info.script.version && _GM_info.script.version !== '1.0.0') {
                     let versionEle = document.querySelector('.markdown-body>h1[id],article>h1');
                     let latestVer = versionEle && versionEle.innerText.match(/\d[\d\.]+/)[0];
@@ -10078,7 +10229,7 @@
                     this.saveSort();
                 }
             }
-            del() {
+            async del() {
                 if (this.ruleUrl.id < 2) {
                     showTips(i18n("cantDel"));
                 } else if (window.confirm(i18n("confirmDel"))) {
@@ -10102,8 +10253,15 @@
                     }
                     rulesData.ruleVersion = 0;
                     storage.setItem("rulesData", rulesData);
-                    ruleParser.rules = ruleParser.rules.filter(item => {return item.from != this.ruleUrl.id});
-                    storage.setItem("rules", ruleParser.rules);
+                    // Filter the stored ranges directly, even if a resource is temporarily unavailable.
+                    const keep = item => (Array.isArray(item) ? item[2] : item.from) != this.ruleUrl.id;
+                    ruleParser.rules = ruleParser.rules.filter(keep);
+                    const saved = await getData("rules");
+                    if (Array.isArray(saved)) await storage.setItem("rules", saved.filter(keep));
+                    else if (saved && Array.isArray(saved.parts)) {
+                        saved.parts = saved.parts.filter(keep);
+                        await storage.setItem("rules", saved);
+                    }
                     this.item.parentNode.removeChild(this.item);
                     //location.reload();
                 }
@@ -10541,8 +10699,8 @@
                 if (editor) {
                     if (editorChanged) {
                         editorChanged = false;
-                        storage.setItem("hpRules", []);
-                        storage.setItem("smartRules", []);
+                        ruleParser.saveCache("hpRules", true);
+                        ruleParser.saveCache("smartRules", true);
                     }
                     customRules = editor.get();
                     if (!customRules) {
@@ -10555,8 +10713,8 @@
                     }
                 } else {
                     if (customRulesInput.value != preCustom) {
-                        storage.setItem("hpRules", []);
-                        storage.setItem("smartRules", []);
+                        ruleParser.saveCache("hpRules", true);
+                        ruleParser.saveCache("smartRules", true);
                     }
                     if (customRulesInput.value == "") {
                         customRules = "";
@@ -10681,7 +10839,7 @@
         return true;
     }
 
-    function updateRules (success, fail, keepCache, forceWedataMirrorFallback) {
+    async function updateRules (success, fail, keepCache, forceWedataMirrorFallback) {
         if (!storage.supportCrossSave()) {
             fail({url:''}, "Not support cross storage");
             showTips("Current platform do not support cross storage!");
@@ -10689,10 +10847,17 @@
         }
         if (inUpdate) return;
         inUpdate = true;
+        try {
+            await ruleParser.loadRules();
+        } catch (e) {
+            inUpdate = false;
+            fail({url: "rules"}, e);
+            return;
+        }
         let ruleIndex = ruleUrls.length - 1;
         if (!keepCache) {
-            storage.setItem("hpRules", []);
-            storage.setItem("smartRules", []);
+            ruleParser.saveCache("hpRules", true);
+            ruleParser.saveCache("smartRules", true);
         }
         let allOk = true;
         let preLength = ruleParser.rules.length;
@@ -10719,6 +10884,7 @@
             return true;
         }
         async function needUpdate(url, id) {
+            if (ruleParser.missingBase) return true;
             if (!/^https:\/\/hoothin\.github\.io\/|\/hoothin\/UserScripts\/.*\/Pagetual\/pagetualRules\.json/i.test(url)) {
                 return true;
             }
@@ -10736,8 +10902,7 @@
                         'accept': 'application/json,text/html'
                     },
                     onload: function(res) {
-                        let version = parseInt(res.response || res.responseText);
-                        resolve(version || -1);
+                        resolve(res.status >= 400 ? -1 : ruleParser.parseRuleVersion(res.response || res.responseText) || -1);
                     },
                     onerror: function(e) {
                         resolve(-1);
@@ -10747,13 +10912,21 @@
                     }
                 });
             });
-            return fetchVersion > (rulesData.ruleVersion || 0);
+            return fetchVersion < 0 || fetchVersion > (rulesData.ruleVersion || 0);
         }
         async function addNextRule() {
             if (ruleIndex < 0) {
-                let now = new Date().getTime();
-                storage.setItem("ruleLastUpdate", now);
-                storage.setItem("rules", ruleParser.rules);
+                if (allOk) ruleParser.missingBase = false;
+                try {
+                    await ruleParser.saveRules();
+                } catch (e) {
+                    inUpdate = false;
+                    fail({url: "rules"}, e);
+                    return;
+                }
+                inUpdate = false;
+                if (!allOk) return;
+                storage.setItem("ruleLastUpdate", Date.now());
                 let curLength = ruleParser.rules.length;
                 if (curLength !== preLength && rulesData.updateNotification) {
                     _GM_notification({
@@ -10765,13 +10938,12 @@
                         }
                     });
                 }
-                inUpdate = false;
                 let rulesDataChanged = false;
                 if (fetchVersion >= 0 && rulesData.ruleVersion !== fetchVersion) {
                     rulesData.ruleVersion = fetchVersion;
                     rulesDataChanged = true;
                 }
-                if (rulesData.uninited && allOk && ruleUrls.length > 1) {
+                if (rulesData.uninited && ruleUrls.length > 1) {
                     rulesData.uninited = false;
                     rulesDataChanged = true;
                 }
@@ -11074,12 +11246,15 @@
                 openInNewTab = rulesData.openInNewTab ? 1 : 0;
                 enableDebug = rulesData.enableDebug;
 
-                let _nextSwitch = await getListData("nextSwitch", location.host);
+                let [_nextSwitch, _forceState, scroll, lastUpdate, _loadNowNum, _autoScrollRate, savedAuthor, paused] = await Promise.all([
+                    getListData("nextSwitch", location.host), getListData("forceState", location.host),
+                    getListData("autoScroll", location.host + location.pathname), getData("ruleLastUpdate"),
+                    getData("loadNowNum"), getData("autoScrollRate"), getData("author"), getListData("pauseState", location.host)
+                ]);
                 if (typeof(_nextSwitch) !== "undefined") {
                     nextIndex = _nextSwitch || 0;
                 }
 
-                let _forceState = await getListData("forceState", location.host);
                 if (typeof(_forceState) == "undefined") {
                     _forceState = await getData("forceState_" + location.host);
                 }
@@ -11088,22 +11263,17 @@
                 }
                 forceState = _forceState;
 
-                autoScroll = await getListData("autoScroll", location.host + location.pathname) || 0;
-
-                updateDate = await getData("ruleLastUpdate");
-
-                let _loadNowNum = await getData("loadNowNum");
+                autoScroll = scroll || 0;
+                updateDate = lastUpdate;
                 if (typeof(_loadNowNum) != "undefined") {
                     loadNowNum = _loadNowNum;
                 }
-                let _autoScrollRate = await getData("autoScrollRate");
                 if (_autoScrollRate) {
                     autoScrollRate = _autoScrollRate;
                 }
 
-                author = await getData("author") || "";
-
-                manualPause = !!await getListData("pauseState", location.host);
+                author = savedAuthor || "";
+                manualPause = !!paused;
 
                 let href = location.href.slice(0, 100);
                 try {
@@ -11179,7 +11349,7 @@
                 startAutoScroll();
 
 
-                if (initConfig(href)) {
+                if (await initConfig(href)) {
                     document.addEventListener("click", e => {
                         if (e.target && typeof e.target.dataset.pagetualPicker !== 'undefined') {
                             e.preventDefault();
@@ -11193,9 +11363,7 @@
                 if (forceState == 1) return;
                 let now = new Date().getTime();
                 if (!updateDate || now - updateDate > 2 * 24 * 60 * 60 * 1000) {
-                    updateRules(() => {
-                    }, (rule, err) => {}, true);
-                    storage.setItem("ruleLastUpdate", now);
+                    updateRules(() => {}, (rule, err) => debug(err, rule.url), true);
                 }
                 callback();
             });
@@ -13240,7 +13408,7 @@
                 setTimeout(async () => {
                     if (meetCors && ruleParser.curSiteRule.smart) {
                         ruleParser.smartRules = ruleParser.smartRules.filter(item => {return item && item.url !== ruleParser.curSiteRule.url;});
-                        storage.setItem("smartRules", ruleParser.smartRules);
+                        ruleParser.saveCache("smartRules");
                     }
                     meetCors = false;
                     let code = ruleParser.curSiteRule.init;

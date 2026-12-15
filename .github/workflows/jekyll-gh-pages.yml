@@ -39,6 +39,12 @@ jobs:
         uses: actions/checkout@v4
       - name: Setup Pages
         uses: actions/configure-pages@v5
+      - name: Compress Pagetual rule resources
+        shell: bash
+        run: |
+          for file in Pagetual/{items_all,pagetualRules}.json; do
+            gzip -9nc "$file" | base64 -w 0 > "$file.gz.b64"
+          done
       - name: Build with Jekyll
         uses: actions/jekyll-build-pages@v1
         with:
