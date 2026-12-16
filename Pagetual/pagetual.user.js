@@ -4549,7 +4549,7 @@
                         "https://github.com/hoothin/UserScripts/tree/master/Pagetual",
                         "https://hoothin.github.io/UserScripts/Pagetual/"];
     const firstRunPage = "https://pagetual.hoothin.com/firstRun";
-    const wedataRulesUrl = "http://wedata.net/databases/AutoPagerize/items_all.json";
+    const wedataRulesUrl = "https://hoothin.github.io/UserScripts/Pagetual/items_all.json"; // wedata.net DNS is dead (SERVFAIL); use the GitHub mirror
     const wedataMirrorRulesUrl = "https://hoothin.github.io/UserScripts/Pagetual/items_all.json";
     const pagetualSource = /(?:^https:\/\/hoothin\.github\.io\/UserScripts|\/hoothin\/UserScripts[^?#]*)\/Pagetual\/pagetualRules\.json(?:[?#]|$)/i;
     const guidePage = /^https?:\/\/.*pagetual.*rule\.html/i;
