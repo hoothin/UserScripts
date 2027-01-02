@@ -59,24 +59,10 @@ detail: The number of pages to turn, 0 for unlimited, -1 to stop
 
 > For example:
 ```
-window.postMessage({ action: 'nextPage', command: 'patetual', detail: 5 }, '*');
+window.postMessage({ action: 'nextPage', command: 'pagetual', detail: 5 }, '*');
 ```
 
-2. **Set configuration**
-
-> Please send the following message body:
-```
-command: "pagetual"
-action: "config"
-detail: The configuration item to be changed
-```
-
-> For example:
-```
-window.postMessage({ action: 'config', command: 'patetual', detail: {enableWhiteList: true} }, '*');
-```
-
-3. **Click load more button**
+2. **Click load more button**
 
 > Please send the following message body:
 ```
@@ -87,7 +73,7 @@ detail: null by default, 0 for unlimited checking load more button, -1 to stop
 
 > For example:
 ```
-window.postMessage({ action: 'loadMore', command: 'patetual', detail: 0 }, '*');
+window.postMessage({ action: 'loadMore', command: 'pagetual', detail: 0 }, '*');
 ```
 + **Receive messages**
 
@@ -95,7 +81,7 @@ window.postMessage({ action: 'loadMore', command: 'patetual', detail: 0 }, '*');
 ```
 {
   action: 'insert',
-  command: 'patetual'
+  command: 'pagetual'
 }
 ```
 
@@ -103,7 +89,7 @@ window.postMessage({ action: 'loadMore', command: 'patetual', detail: 0 }, '*');
 ```
 {
   action: 'lastPage',
-  command: 'patetual'
+  command: 'pagetual'
 }
 ```
 
